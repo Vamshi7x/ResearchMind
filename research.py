@@ -11,8 +11,6 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
 from langchain_groq import ChatGroq
-from langchain_mistralai import ChatMistralAI
-from langchain_google_genai import ChatGoogleGenerativeAI  # optional alternative provider
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from dotenv import load_dotenv
@@ -98,25 +96,22 @@ class State(TypedDict):
 # -----------------------------
 # 2) LLM (primary + fallback)
 # -----------------------------
-# Primary LLM — Mistral Small
-primary_llm = ChatMistralAI(
-    model="mistral-small-2506",
-    temperature=0.1,
-    mistral_api_key=os.getenv("MISTRAL_API_KEY"),
-)
-
-# Fallback LLM — Groq
-fallback_llm = ChatGroq(
+# Primary LLM — Groq
+primary_llm = ChatGroq(
     model="openai/gpt-oss-120b",
     temperature=0.1,
     groq_api_key=os.getenv("GROQ_API_KEY"),
+    max_retries=2,
 )
 
-# To skip Mistral entirely (e.g. no billing set up), swap the two above:
-# primary_llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0.1,
-#                        groq_api_key=os.getenv("GROQ_API_KEY"))
-# fallback_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.1,
-#                                       google_api_key=os.getenv("GOOGLE_API_KEY"))
+# Fallback LLM — a different Groq model (Groq rate-limits per model,
+# so if one is throttled the other usually still works)
+fallback_llm = ChatGroq(
+    model="llama-3.3-70b-versatile",
+    temperature=0.1,
+    groq_api_key=os.getenv("GROQ_API_KEY"),
+    max_retries=2,
+)
 
 # Plain-text calls (worker): primary, then fallback on any exception
 llm = primary_llm.with_fallbacks([fallback_llm])
@@ -567,7 +562,7 @@ async def generate_research_report(req: ResearchRequest):
             "recency_days": 3650,
             "plan": None,
             "final": "",
-        })
+        }, config={"max_concurrency": 2})
 
         plan = result.get("plan")
 
