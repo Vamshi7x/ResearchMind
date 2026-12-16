@@ -12,7 +12,7 @@ from langgraph.types import Send
 
 from langchain_groq import ChatGroq
 from langchain_mistralai import ChatMistralAI
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai import ChatGoogleGenerativeAI  # optional alternative provider
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from dotenv import load_dotenv
@@ -96,25 +96,44 @@ class State(TypedDict):
 
 
 # -----------------------------
-# 2) LLM
+# 2) LLM (primary + fallback)
 # -----------------------------
-# llm = ChatMistralAI(model="mistral-small-2506", temperature=0.2)
 # Primary LLM — Mistral Small
 primary_llm = ChatMistralAI(
     model="mistral-small-2506",
     temperature=0.1,
-    mistral_api_key=os.getenv("MISTRAL_API_KEY")
+    mistral_api_key=os.getenv("MISTRAL_API_KEY"),
 )
 
-# Fallback LLM — Groq Llama 3.3
+# Fallback LLM — Groq
 fallback_llm = ChatGroq(
     model="openai/gpt-oss-120b",
     temperature=0.1,
-    groq_api_key=os.getenv("GROQ_API_KEY")
+    groq_api_key=os.getenv("GROQ_API_KEY"),
 )
 
-# Combine using LangChain's native fallback wrapper
+# To skip Mistral entirely (e.g. no billing set up), swap the two above:
+# primary_llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0.1,
+#                        groq_api_key=os.getenv("GROQ_API_KEY"))
+# fallback_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.1,
+#                                       google_api_key=os.getenv("GOOGLE_API_KEY"))
+
+# Plain-text calls (worker): primary, then fallback on any exception
 llm = primary_llm.with_fallbacks([fallback_llm])
+
+
+def structured_llm(schema):
+    """
+    Structured-output calls with a REAL fallback.
+
+    Calling .with_structured_output() on a with_fallbacks() wrapper only
+    uses the primary model, so we attach the schema to each model first,
+    then wrap them with the fallback.
+    """
+    return primary_llm.with_structured_output(schema).with_fallbacks(
+        [fallback_llm.with_structured_output(schema)]
+    )
+
 
 # -----------------------------
 # 3) Router
@@ -135,7 +154,7 @@ If needs_research=true:
 """
 
 def router_node(state: State) -> dict:
-    decider = llm.with_structured_output(RouterDecision)
+    decider = structured_llm(RouterDecision)
     decision = decider.invoke(
         [
             SystemMessage(content=ROUTER_SYSTEM),
@@ -224,7 +243,7 @@ def research_node(state: State) -> dict:
     if not raw:
         return {"evidence": []}
 
-    extractor = llm.with_structured_output(EvidencePack)
+    extractor = structured_llm(EvidencePack)
     pack = extractor.invoke(
         [
             SystemMessage(content=RESEARCH_SYSTEM),
@@ -289,7 +308,7 @@ Output must match ResearchPlan schema.
 """
 
 def orchestrator_node(state: State) -> dict:
-    planner = llm.with_structured_output(ResearchPlan)
+    planner = structured_llm(ResearchPlan)
     mode = state.get("mode", "closed_book")
     evidence = state.get("evidence", [])
 
@@ -531,7 +550,7 @@ class ResearchResponse(BaseModel):
 async def generate_research_report(req: ResearchRequest):
     """
     Generate a professional research report on any topic.
-    
+
     - **topic**: The research topic (e.g. "AI trends in healthcare 2025")
     - **audience**: Target audience (e.g. "investors", "developers", "general")
     - **report_type**: Optional report type override
