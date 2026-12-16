@@ -11,6 +11,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
 from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI  # used for Hugging Face router (OpenAI-compatible)
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from dotenv import load_dotenv
@@ -96,37 +97,55 @@ class State(TypedDict):
 # -----------------------------
 # 2) LLM (primary + fallback)
 # -----------------------------
+# Model names are configurable via .env so future provider
+# deprecations don't require code changes.
+PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "openai/gpt-oss-120b")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "openai/gpt-oss-20b")
+HF_MODEL = os.getenv("HF_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+
 # Primary LLM — Groq
 primary_llm = ChatGroq(
-    model="openai/gpt-oss-120b",
+    model=PRIMARY_MODEL,
     temperature=0.1,
     groq_api_key=os.getenv("GROQ_API_KEY"),
     max_retries=2,
 )
 
-# Fallback LLM — a different Groq model (Groq rate-limits per model,
-# so if one is throttled the other usually still works)
+# Fallback 1 — a different Groq model (Groq rate-limits per model)
 fallback_llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
+    model=FALLBACK_MODEL,
     temperature=0.1,
     groq_api_key=os.getenv("GROQ_API_KEY"),
     max_retries=2,
 )
 
-# Plain-text calls (worker): primary, then fallback on any exception
-llm = primary_llm.with_fallbacks([fallback_llm])
+# Fallback 2 — DeepSeek via Hugging Face Inference Providers (only if HF_TOKEN is set).
+# Uses HF's OpenAI-compatible router; free accounts only get a small monthly credit.
+fallback_llms = [fallback_llm]
+if os.getenv("HF_TOKEN"):
+    hf_llm = ChatOpenAI(
+        model=HF_MODEL,
+        base_url="https://router.huggingface.co/v1",
+        api_key=os.getenv("HF_TOKEN"),
+        temperature=0.1,
+        max_retries=1,
+    )
+    fallback_llms.append(hf_llm)
+
+# Plain-text calls (worker): primary, then fallbacks on any exception
+llm = primary_llm.with_fallbacks(fallback_llms)
 
 
 def structured_llm(schema):
     """
-    Structured-output calls with a REAL fallback.
+    Structured-output calls with REAL fallbacks.
 
     Calling .with_structured_output() on a with_fallbacks() wrapper only
     uses the primary model, so we attach the schema to each model first,
-    then wrap them with the fallback.
+    then wrap them with the fallbacks.
     """
     return primary_llm.with_structured_output(schema).with_fallbacks(
-        [fallback_llm.with_structured_output(schema)]
+        [m.with_structured_output(schema) for m in fallback_llms]
     )
 
 
@@ -315,7 +334,7 @@ def orchestrator_node(state: State) -> dict:
                     f"Research Topic: {state['topic']}\n"
                     f"Mode: {mode}\n"
                     f"As-of: {state['as_of']} (recency_days={state['recency_days']})\n\n"
-                    f"Available Evidence:\n{[e.model_dump() for e in evidence][:20]}"
+                    f"Available Evidence:\n{[e.model_dump() for e in evidence][:10]}"
                 )
             ),
         ]
@@ -399,8 +418,8 @@ def worker_node(payload: dict) -> dict:
 
     questions_text = "\n- " + "\n- ".join(section.key_questions)
     evidence_text = "\n".join(
-        f"- {e.title} | {e.url} | {e.published_at or 'date:unknown'} | {e.snippet or ''}"
-        for e in evidence[:25]
+        f"- {e.title} | {e.url} | {e.published_at or 'date:unknown'} | {(e.snippet or '')[:300]}"
+        for e in evidence[:10]
     )
 
     section_md = llm.invoke(
@@ -562,7 +581,7 @@ async def generate_research_report(req: ResearchRequest):
             "recency_days": 3650,
             "plan": None,
             "final": "",
-        }, config={"max_concurrency": 2})
+        }, config={"max_concurrency": 1})
 
         plan = result.get("plan")
 
